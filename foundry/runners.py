@@ -11,6 +11,7 @@ never into the base branch.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import fnmatch
 import os
 import posixpath
@@ -34,6 +35,11 @@ INTEGRATION = "foundry/integration"
 REJECTED_HEADING = "Rejected attempt: do not reapply as is; fix the cause"
 BLOCKED_NOTES_HEADING = "Previous attempt notes"
 BLOCKED_NOTES_CHARS = 4_000
+AUDIT_TESTS_CHARS = 12_000
+EVIDENCE_STREAM_CHARS = 8_000
+EVIDENCE_HEAD_CHARS = 2_000
+EVIDENCE_TAIL_CHARS = 6_000
+EVIDENCE_TOTAL_CHARS = 60_000
 SIBLING_CHARS = 40_000
 REJECTED_DIFF_CHARS = 20 * 1024
 COMMAND_TIMEOUT_DEFAULT = 300
@@ -275,6 +281,8 @@ class Runners:
         self.emit = emit
         self._attempt_dir: Optional[Path] = None
         self._prev_dir: Optional[Path] = None
+        self._last_snapshot_meta: dict = {"reduced": [], "dropped": [], "source_reduced": [], "source_dropped": []}
+        self._last_audit_meta: dict = {}
         self.integ = INTEGRATION
         self.base = _git(self.dir, "rev-parse", "--abbrev-ref", "HEAD").strip() if (self.dir / ".git").exists() else ""
 
@@ -420,7 +428,7 @@ class Runners:
         cap = int(ctx.get("max_chars") or SNAPSHOT_CHARS)
         inc = ctx.get("include") or []
         exc = ctx.get("exclude") if "exclude" in ctx else SNAPSHOT_EXCLUDE_DEFAULT
-        focused = str(ctx.get("mode") or "full").strip().lower() == "focused" and task is not None
+        focused = str(ctx.get("mode") or "full").strip().lower() == "focused"
         ref = self._tip()
         names = _git(self.dir, "ls-tree", "-r", "--name-only", ref).splitlines()
 
@@ -464,6 +472,10 @@ class Runners:
                 + [n for n in filtered if n in same_dir_sources and n not in named_files]
                 + [n for n in filtered if n in helper_files]
             )
+        elif focused and first:
+            full_set = set(first) & set(filtered)
+            focus_dirs = {posixpath.dirname(_norm(n)) for n in full_set}
+            priority_order = [n for n in filtered if n in full_set]
 
         first_set = set(first) | set(priority_order)
         rank = {n: idx for idx, n in enumerate(priority_order)}
@@ -505,6 +517,12 @@ class Runners:
             used += len(body)
             full_included.add(name)
             out.append(f"--- {name}\n{body}")
+        self._last_snapshot_meta = {
+            "reduced": list(reduced),
+            "dropped": list(omitted),
+            "source_reduced": [n for n in reduced if _is_source_code(n)],
+            "source_dropped": [n for n in omitted if _is_source_code(n)],
+        }
         if task is not None:
             reduced_set = set(reduced)
             problems: list[tuple[str, str]] = []
@@ -875,6 +893,7 @@ class Runners:
         self.record("smoke.txt", f"$ {cmd}\nexit code: {code}\n--- stdout\n{out}\n--- stderr\n{err}")
         ev = self.dir / "logs" / "evidence" / task.id
         ev.mkdir(parents=True, exist_ok=True)
+        (ev / "command.txt").write_text(f"{cmd}\n")
         (ev / "stdout.txt").write_text(out)
         (ev / "stderr.txt").write_text(err)
         (ev / "exit_code.txt").write_text(f"{code}\n")
@@ -894,37 +913,187 @@ class Runners:
                 return False, f"merge conflict into {self.integ}:\n{text}"
             return True, ""
 
-    def _evidence_text(self) -> str:
-        """Per task dir under logs/evidence: exit code plus the last 1500 chars of stdout and stderr, inline."""
+    @staticmethod
+    def _cap_stream(text: str, limit: int = EVIDENCE_STREAM_CHARS,
+                    head: int = EVIDENCE_HEAD_CHARS, tail: int = EVIDENCE_TAIL_CHARS) -> tuple[str, bool]:
+        """Cap a stream at `limit` chars; when cutting, keep the first `head` and last `tail` chars
+        with an explicit omission marker."""
+        if len(text) <= limit:
+            return text, False
+        omitted = len(text) - head - tail
+        return f"{text[:head]}\n[... {omitted} chars omitted ...]\n{text[-tail:]}", True
+
+    @staticmethod
+    def _cap_test_lines(stdout: str, limit: int = AUDIT_TESTS_CHARS) -> str:
+        """Cap test-list stdout at `limit` chars with an explicit `[truncated N lines]` marker."""
+        if len(stdout) <= limit:
+            return stdout
+        lines = stdout.splitlines()
+        kept: list[str] = []
+        used = 0
+        for idx, line in enumerate(lines):
+            remaining = len(lines) - idx
+            marker = f"\n[truncated {remaining} lines]" if kept else f"[truncated {remaining} lines]"
+            add = len(line) + (1 if kept else 0)
+            if used + add + len(marker) > limit:
+                return "\n".join(kept) + marker
+            kept.append(line)
+            used += add
+        return "\n".join(kept)
+
+    def _run_audit_tests(self) -> tuple[str, dict]:
+        """Run optional commands.audit_tests in a detached worktree of the integration tip and save
+        outputs to logs/evidence/_tests/. Returns (prompt_section_text, metadata)."""
+        cmd = ((self.cfg.get("commands") or {}).get("audit_tests") or "").strip()
+        if not cmd:
+            return "", {"command": "", "exit_code": None, "lines": 0, "ran": False}
+        ref = self._tip()
+        with self._worktree(ref, detach=True) as wt:
+            rc, out, err, _ = self._run("audit_tests", cmd, wt, True)
+        code: int | str = rc if rc is not None else "timeout"
+        ev = self.dir / "logs" / "evidence" / "_tests"
+        ev.mkdir(parents=True, exist_ok=True)
+        (ev / "command.txt").write_text(f"{cmd}\n")
+        (ev / "exit_code.txt").write_text(f"{code}\n")
+        (ev / "stdout.txt").write_text(out)
+        (ev / "stderr.txt").write_text(err)
+        line_count = len(out.splitlines())
+        meta = {"command": cmd, "exit_code": code, "lines": line_count, "ran": True}
+        if rc != 0:
+            return f"test list unavailable (command `{cmd}` exited with {code})", meta
+        capped = self._cap_test_lines(out)
+        return (capped if capped.strip() else "(no output)"), meta
+
+    def _build_evidence(self) -> tuple[str, dict]:
+        """Build inline evidence text from logs/evidence/* (excluding _tests) and return (text, meta).
+        Each stream is capped at 8000 chars (head 2000 + marker + tail 6000); total evidence is
+        capped at 60000 chars by dropping the oldest entries with an explicit marker."""
         ev = self.dir / "logs" / "evidence"
-        parts = []
-        for d in sorted(p for p in ev.glob("*") if p.is_dir()) if ev.exists() else []:
-            def tail(name):
-                f = d / name
-                return f.read_text(errors="replace")[-1500:] if f.exists() else "(missing)"
-            parts.append(f"--- {d.name}\nexit code: {tail('exit_code.txt').strip()}\n"
-                         f"stdout (last 1500 chars):\n{tail('stdout.txt')}\nstderr (last 1500 chars):\n{tail('stderr.txt')}")
-        return "\n".join(parts)
+        dirs = sorted(p for p in ev.glob("*") if p.is_dir() and p.name != "_tests") if ev.exists() else []
+        entries: list[tuple[str, str, bool]] = []
+        all_names: list[str] = []
+        truncated_names: list[str] = []
+        for d in dirs:
+            all_names.append(d.name)
+            cmd_f = d / "command.txt"
+            cmd_text = cmd_f.read_text(errors="replace").strip() if cmd_f.exists() else ""
+            cmd_text = cmd_text or "(not recorded)"
+            code_f = d / "exit_code.txt"
+            code_text = code_f.read_text(errors="replace").strip() if code_f.exists() else "(missing)"
+            out_f = d / "stdout.txt"
+            if out_f.exists():
+                out_text, out_trunc = self._cap_stream(out_f.read_text(errors="replace"))
+            else:
+                out_text, out_trunc = "(missing)", False
+            err_f = d / "stderr.txt"
+            if err_f.exists():
+                err_text, err_trunc = self._cap_stream(err_f.read_text(errors="replace"))
+            else:
+                err_text, err_trunc = "(missing)", False
+            was_trunc = out_trunc or err_trunc
+            if was_trunc:
+                truncated_names.append(d.name)
+            entry = (
+                f"--- {d.name}\n"
+                f"command: {cmd_text}\n"
+                f"exit code: {code_text}\n"
+                f"stdout:\n{out_text}\n"
+                f"stderr:\n{err_text}"
+            )
+            entries.append((d.name, entry, was_trunc))
+
+        dropped: list[str] = []
+        kept = list(entries)
+        while kept:
+            marker = (
+                f"[dropped {len(dropped)} oldest evidence entries for size cap: {', '.join(dropped)}]"
+                if dropped else ""
+            )
+            body = "\n".join(([marker] if marker else []) + [t for _, t, _ in kept])
+            if len(body) <= EVIDENCE_TOTAL_CHARS:
+                meta = {"entries": all_names, "truncated": truncated_names, "dropped": dropped}
+                return body, meta
+            name, _, _ = kept.pop(0)
+            dropped.append(name)
+
+        marker = (
+            f"[dropped {len(dropped)} oldest evidence entries for size cap: {', '.join(dropped)}]"
+            if dropped else ""
+        )
+        meta = {"entries": all_names, "truncated": truncated_names, "dropped": dropped}
+        return marker, meta
+
+    def _evidence_text(self) -> str:
+        text, _ = self._build_evidence()
+        return text
+
+    def audit_header(self) -> str:
+        """Deterministic header written by code before the model's gap report."""
+        meta = self._last_audit_meta
+        date_s = meta.get("date") or dt.date.today().isoformat()
+        tests = meta.get("audit_tests") or {}
+        ev = meta.get("evidence") or {}
+        snap = meta.get("snapshot") or {}
+
+        if tests.get("ran"):
+            test_line = f"`{tests['command']}` (exit {tests['exit_code']}, {tests['lines']} lines)"
+        else:
+            test_line = "(not configured)"
+
+        entries_s = ", ".join(ev.get("entries") or []) or "none"
+        trunc_s = ", ".join(ev.get("truncated") or []) or "none"
+        dropped_ev = ev.get("dropped") or []
+        src_red = ", ".join(snap.get("source_reduced") or []) or "none"
+        src_drop = ", ".join(snap.get("source_dropped") or []) or "none"
+
+        lines = [
+            "## Audit metadata",
+            "",
+            f"- Date: {date_s}",
+            f"- Test command: {test_line}",
+            f"- Evidence entries: {entries_s}",
+            f"- Truncated evidence: {trunc_s}",
+        ]
+        if dropped_ev:
+            lines.append(f"- Dropped evidence (size cap): {', '.join(dropped_ev)}")
+        lines += [
+            f"- Source files reduced to declarations: {src_red}",
+            f"- Source files dropped: {src_drop}",
+            "",
+            "---",
+            "",
+        ]
+        return "\n".join(lines) + "\n"
 
     def gap_analyzer(self) -> str:
         tasks = self._read("tasks.md")
         outputs = " ".join(t.fields.get("Outputs", "") for t in parse_tasks(tasks))
         tree = _git(self.dir, "ls-tree", "-r", "--name-only", self._tip()).splitlines()
         named = [n for n in tree if n in outputs]  # files a task Outputs line names
-        return self._call_role(
-            "gap-analyzer",
-            bounded=False,
-            spec=self.doc_text("spec"),
-            plan=self.doc_text("plan"),
-            repository=self._snapshot(named),
-            tasks=tasks,
-            evidence=self._evidence_text(),
-        ).text
+        tests_text, tests_meta = self._run_audit_tests()
+        evidence_text, ev_meta = self._build_evidence()
+        repo_text = self._snapshot(named)
+        self._last_audit_meta = {
+            "date": dt.date.today().isoformat(),
+            "audit_tests": tests_meta,
+            "evidence": ev_meta,
+            "snapshot": dict(self._last_snapshot_meta),
+        }
+        sections: dict[str, str] = {
+            "spec": self.doc_text("spec"),
+            "plan": self.doc_text("plan"),
+            "repository": repo_text,
+            "tasks": tasks,
+            "evidence": evidence_text,
+        }
+        if tests_text:
+            sections["Tests that ran"] = tests_text
+        return self._call_role("gap-analyzer", bounded=False, **sections).text
 
     # git worktree helpers
 
     @contextlib.contextmanager
-    def _worktree(self, branch: str, create: bool = False, start: str = ""):
+    def _worktree(self, branch: str, create: bool = False, start: str = "", detach: bool = False):
         """Check out `branch` inside a throwaway git worktree under a temporary directory so
         the main working tree and its checked-out branch are never disturbed."""
         _git(self.dir, "worktree", "prune", check=False)
@@ -932,6 +1101,8 @@ class Runners:
             wt = Path(tmp) / "tree"
             if create:
                 _git(self.dir, "worktree", "add", "-q", "-B", branch, str(wt), start or self.integ)
+            elif detach:
+                _git(self.dir, "worktree", "add", "-q", "--detach", str(wt), branch)
             else:
                 _git(self.dir, "worktree", "add", "-q", str(wt), branch)
             try:

@@ -104,7 +104,7 @@ python -m foundry audit <project_dir>                             # runs the Gap
 - **Focused context:** With `context.mode: focused`, small files, non-source files and files in a task's directories stay in full. Other source files are reduced to declarations, with a notice in the prompt. Name the paths a task needs in its Inputs.
 - **Rate limits:** On a Claude limit the orchestrator saves state, sleeps until `resume_at`, probes Claude and resumes. Tasks that Flash must not do (unbounded work) wait for Claude. `--no-wait` stops instead of sleeping.
 - **Observability:** Every model call logs `role`, `duration_s`, `prompt_chars`, `reply_chars`, and (when reported by `claude`) `cost_usd`, `input_tokens`, `output_tokens`, and `num_turns` to `logs/calls.jsonl`, and accumulates `cost_usd` in `logs/state.json` and `logs/status.md`.
-- **Smoke and evidence:** `has_ui: false` runs `commands.smoke` after review and records `stdout.txt`, `stderr.txt` and `exit_code.txt` under `logs/evidence/<task-id>/`. The Gap Analyzer reads that evidence.
+- **Smoke, evidence and audit:** `has_ui: false` runs `commands.smoke` after review and records `command.txt`, `stdout.txt`, `stderr.txt` and `exit_code.txt` under `logs/evidence/<task-id>/`. `foundry audit` optionally runs `commands.audit_tests` in a detached worktree of the integration tip (saving outputs to `logs/evidence/_tests/` and passing a capped "Tests that ran" section to the Gap Analyzer), inlines capped evidence streams (8000 chars per stream with head/tail marker, 60000 chars total), and prepends a deterministic audit metadata header (date, test command status, evidence summary, and source files reduced or dropped by the snapshot) to `logs/gap-report.md`.
 
 ## Limits
 

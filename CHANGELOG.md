@@ -2,6 +2,16 @@
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions are not stable before 1.0.
 
+## [Unreleased]
+
+### Added
+- Optional `commands.audit_tests` in `project.yaml`: `foundry audit` runs it in a detached worktree of the integration tip with the configured command timeout, saves `command.txt`, `exit_code.txt`, `stdout.txt`, and `stderr.txt` under `logs/evidence/_tests/`, and passes the output to the Gap Analyzer in a `"Tests that ran"` prompt section (capped at 12000 chars with `[truncated N lines]`, or `"test list unavailable"` on failure/timeout).
+- `Runners.playwright` now writes `command.txt` alongside `stdout.txt`, `stderr.txt`, and `exit_code.txt` under `logs/evidence/<task>/`.
+- Deterministic audit metadata header prepended to `logs/gap-report.md` after reply validation: audit date, test command/exit code/line count, evidence entries and truncations, and tracked source files reduced to declarations or dropped by the repository snapshot.
+
+### Changed
+- `_evidence_text` now includes the recorded command (or `(not recorded)`), caps each stream at 8000 chars keeping the first 2000 and last 6000 chars with `[... N chars omitted ...]`, and caps total evidence at 60000 chars by dropping the oldest entries with an explicit marker naming them.
+
 ## [0.1.1] - 2026-11-27
 
 Fixes for four problems found while building spanslo.

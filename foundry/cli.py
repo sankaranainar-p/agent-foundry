@@ -101,7 +101,7 @@ def main(argv=None, providers=None, agent_runner=None) -> int:
         gap_text, lot_text = _split_audit(reply)
         gap_path = project / "logs" / "gap-report.md"
         gap_path.parent.mkdir(parents=True, exist_ok=True)
-        gap_path.write_text(gap_text)
+        gap_path.write_text(runners.audit_header() + gap_text)
         if lot_text:
             (project / "logs" / "parking-lot.md").write_text(lot_text)
         print(f"wrote {gap_path}")

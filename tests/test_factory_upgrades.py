@@ -341,8 +341,8 @@ def test_gap_analyzer_prompt_has_inline_evidence_and_outputs_files(proj):
     r, _ = runners(proj, lambda p: prompts.append(p) or "")
     r.gap_analyzer()
     p = prompts[0]
-    assert "exit code: 3" in p and "TAIL-OUT" in p and "TAIL-ERR" in p
-    assert "X" * 1492 + "TAIL-OUT" in p and "X" * 1493 not in p  # exactly the last 1500 chars
+    assert "command: (not recorded)" in p and "exit code: 3" in p and "TAIL-OUT" in p and "TAIL-ERR" in p
+    assert "X" * 2000 + "TAIL-OUT" in p  # under 8000 char stream cap, kept in full
     assert "unit tests alone are not proof" in p and "not proven" in p and "end-to-end evidence file" in p
 
 
@@ -541,5 +541,139 @@ def test_snapshot_reduced_satisfies_file_warns_logs_and_fails_fast_before_model_
     warns = [e for e in events if e.get("event") == "snapshot_warning"]
     assert len(warns) == 1 and warns[0]["file"] == "other/rules.go" and warns[0]["status"] == "reduced"
     assert parse_tasks((proj / "tasks.md").read_text())[0].status == "blocked"
+
+
+def test_audit_tests_success_truncation_and_prompt_section(proj):
+    # Generate > 12000 chars of test lines to verify both saving and [truncated N lines] cap.
+    cmd = "python3 -c \"for i in range(400): print(f'test_case_{i:04d} PASSED ' + 'x'*40)\""
+    prompts = []
+
+    def prim(prompt):
+        prompts.append(prompt)
+        return "# Gap Report\n| R-001 | met | logs/evidence/_tests/stdout.txt |\n"
+
+    r, _ = runners(proj, prim)
+    r.cfg.setdefault("commands", {})["audit_tests"] = cmd
+    r.gap_analyzer()
+
+    ev = proj / "logs" / "evidence" / "_tests"
+    assert (ev / "command.txt").read_text().strip() == cmd
+    assert (ev / "exit_code.txt").read_text().strip() == "0"
+    assert len((ev / "stdout.txt").read_text().splitlines()) == 400
+    assert (ev / "stderr.txt").exists()
+
+    p = prompts[0]
+    assert "=== Tests that ran ===" in p
+    assert "test_case_0000 PASSED" in p
+    assert "[truncated " in p and " lines]" in p
+    # The prompt section body must stay within 12000 chars.
+    sec_body = p.split("=== Tests that ran ===\n", 1)[1]
+    assert len(sec_body) <= 12_000
+
+
+def test_audit_tests_failure_timeout_and_unset(proj):
+    # 1. Unset: skips _tests and omits "Tests that ran" section.
+    prompts: list[str] = []
+    r, _ = runners(proj, lambda p: prompts.append(p) or "# Gap Report\n| R-001 | met |\n")
+    r.gap_analyzer()
+    assert not (proj / "logs" / "evidence" / "_tests").exists()
+    assert "=== Tests that ran ===" not in prompts[-1]
+
+    # 2. Failure: does not abort, records nonzero exit code, tells analyzer "test list unavailable".
+    r.cfg.setdefault("commands", {})["audit_tests"] = "echo failing-test >&2; exit 2"
+    r.gap_analyzer()
+    ev = proj / "logs" / "evidence" / "_tests"
+    assert (ev / "exit_code.txt").read_text().strip() == "2"
+    assert "failing-test" in (ev / "stderr.txt").read_text()
+    assert "=== Tests that ran ===" in prompts[-1]
+    assert "test list unavailable" in prompts[-1]
+
+    # 3. Timeout: does not abort, records "timeout", tells analyzer "test list unavailable".
+    r.cfg.setdefault("limits", {})["command_timeout_seconds"] = 0.2
+    r.cfg["commands"]["audit_tests"] = "python3 -c 'import time; time.sleep(5)'"
+    r.gap_analyzer()
+    assert (ev / "exit_code.txt").read_text().strip() == "timeout"
+    assert "test list unavailable" in prompts[-1]
+
+
+def test_playwright_writes_command_txt_and_evidence_head_tail_and_total_cap(proj):
+    # playwright writes command.txt
+    dev, _ = runners(proj, lambda p: DIFF)
+    branch = dev.developer(task(proj))
+    r, _ = runners(proj, lambda p: "")
+    ok, _ = r.playwright(task(proj), branch)
+    assert ok
+    ev1 = proj / "logs" / "evidence" / "T-001"
+    assert (ev1 / "command.txt").read_text().strip() == "echo smoke-ok"
+
+    # Stream > 8000 chars keeps first 2000 + marker + last 6000.
+    head = "H" * 2000
+    mid = "M" * 500
+    tail = "T" * 6000
+    (ev1 / "stdout.txt").write_text(head + mid + tail)
+    text, meta = r._build_evidence()
+    assert "command: echo smoke-ok" in text
+    assert head in text and tail in text and "M" not in text
+    assert "[... 500 chars omitted ...]" in text
+    assert meta["truncated"] == ["T-001"]
+
+    # Total cap at 60000 chars drops oldest entries with a marker naming them.
+    for i in range(1, 10):
+        d = proj / "logs" / "evidence" / f"T-{i:03d}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "command.txt").write_text(f"cmd-{i}\n")
+        (d / "exit_code.txt").write_text("0\n")
+        (d / "stdout.txt").write_text(f"S{i}" * 4500)  # 9000 chars -> capped to ~8030
+        (d / "stderr.txt").write_text(f"E{i}" * 4500)  # 9000 chars -> capped to ~8030
+    total_text, total_meta = r._build_evidence()
+    assert len(total_text) <= 60_000
+    assert total_meta["dropped"]
+    assert total_text.startswith("[dropped ")
+    for dropped_name in total_meta["dropped"]:
+        assert dropped_name in total_text.splitlines()[0]
+    assert "--- T-009" in total_text  # newest entry kept
+
+
+def test_audit_header_lists_date_tests_evidence_and_reduced_or_dropped_source_files(proj):
+    (proj / "src").mkdir()
+    (proj / "other").mkdir()
+    (proj / "src" / "main.py").write_text("def main():\n    return 1\n")
+    # Large source file outside src/ -> reduced in focused mode.
+    (proj / "other" / "reduced_mod.py").write_text(
+        "# Reduced module\ndef helper():\n    x = '" + ("a" * 7000) + "'\n    return x\n"
+    )
+    # Huge source file -> dropped by max_chars.
+    (proj / "src" / "dropped_mod.py").write_text("def huge():\n    return '" + ("b" * 20000) + "'\n")
+    (proj / "tasks.md").write_text(
+        "# Tasks\n\n## T-001: Build main\nSatisfies: R-001\nInputs: src/main.py\n"
+        "Outputs: src/main.py\nDone when: works\nAllowed models: Claude\nStatus: done\n"
+    )
+    (proj / "project.yaml").write_text(
+        'name: p\ncommands:\n  smoke: "echo ok"\n  audit_tests: "printf \'test_a\\ntest_b\\n\'"\n'
+        "has_ui: false\nmodels:\n  fallback: m\n"
+        "context:\n  mode: focused\n  max_chars: 10000\n"
+    )
+    git(proj, "add", "-A")
+    git(proj, "commit", "-qm", "setup audit header test")
+
+    ev = proj / "logs" / "evidence" / "T-001"
+    ev.mkdir(parents=True)
+    (ev / "command.txt").write_text("echo ok\n")
+    (ev / "exit_code.txt").write_text("0\n")
+    (ev / "stdout.txt").write_text("Z" * 9000)  # truncated
+    (ev / "stderr.txt").write_text("")
+
+    reply = "# Gap Report\n| R-001 | met | logs/evidence/T-001/stdout.txt |\n"
+    assert main(["audit", str(proj)], providers=(lambda p: reply, lambda p: "", "m")) == 0
+    report = (proj / "logs" / "gap-report.md").read_text()
+    assert "## Audit metadata" in report
+    assert "- Date: " in report
+    assert "exit 0, 2 lines" in report
+    assert "- Evidence entries: T-001" in report
+    assert "- Truncated evidence: T-001" in report
+    assert "other/reduced_mod.py" in report
+    assert "src/dropped_mod.py" in report
+    assert report.index("## Audit metadata") < report.index("# Gap Report")
+
 
 
