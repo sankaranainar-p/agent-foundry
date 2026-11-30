@@ -1,0 +1,12 @@
+#!/bin/sh
+# Reject commit messages that carry AI co-author or attribution lines.
+# Enable once per clone: git config core.hooksPath .githooks
+
+msg_file="$1"
+
+if grep -Eiq '^[[:space:]]*co-authored-by:|generated with \[?claude|claude-session:' "$msg_file"; then
+  echo "commit-msg: remove Co-Authored-By / AI attribution lines before committing." >&2
+  exit 1
+fi
+
+exit 0
