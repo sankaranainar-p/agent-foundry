@@ -5,7 +5,7 @@
 
 A generic, spec-driven software factory for AI agents. A reviewed spec goes in. Verified code comes out.
 
-**Status: v0.1.1, early.** It built the first release of [spanslo](https://github.com/sankaranainar-p/spanslo) end to end. Interfaces can change before 1.0. See [Limits](#limits).
+**Status: v0.1.2, early.** It built the first release of [spanslo](https://github.com/sankaranainar-p/spanslo) end to end. Interfaces can change before 1.0. See [Limits](#limits).
 
 Design and analysis happen up front with [EGM](https://github.com/google/elephant-goldfish-model) (elephant and goldfish) and, optionally, GitHub Spec Kit. Then a pipeline of agents builds, verifies, reviews, tests, and audits the work inside isolated git worktrees, and survives rate limits without losing state.
 

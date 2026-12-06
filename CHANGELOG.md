@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-05
+
 ### Added
 - Optional `commands.audit_tests` in `project.yaml`: `foundry audit` runs it in a detached worktree of the integration tip with the configured command timeout, saves `command.txt`, `exit_code.txt`, `stdout.txt`, and `stderr.txt` under `logs/evidence/_tests/`, and passes the output to the Gap Analyzer in a `"Tests that ran"` prompt section (capped at 12000 chars with `[truncated N lines]`, or `"test list unavailable"` on failure/timeout).
 - `Runners.playwright` now writes `command.txt` alongside `stdout.txt`, `stderr.txt`, and `exit_code.txt` under `logs/evidence/<task>/`.
