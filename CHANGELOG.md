@@ -7,10 +7,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 - Optional `commands.audit_tests` in `project.yaml`: `foundry audit` runs it in a detached worktree of the integration tip with the configured command timeout, saves `command.txt`, `exit_code.txt`, `stdout.txt`, and `stderr.txt` under `logs/evidence/_tests/`, and passes the output to the Gap Analyzer in a `"Tests that ran"` prompt section (capped at 12000 chars with `[truncated N lines]`, or `"test list unavailable"` on failure/timeout).
 - `Runners.playwright` now writes `command.txt` alongside `stdout.txt`, `stderr.txt`, and `exit_code.txt` under `logs/evidence/<task>/`.
+- `Runners.verify` writes `command.txt`, `exit_code.txt`, `stdout.txt`, and `stderr.txt` for each `build`, task `Verify:` and `test` step under `logs/evidence/<task-id>/verify/<step>/`. The folder is cleared at the start of each verify, so only the task's last attempt is kept. `foundry audit` includes these entries in the evidence text, labeled `(verify evidence)`.
+- Exit code 3 for `run` and `audit`: an authentication failure (such as an expired Claude login) or any other non rate limit `ProviderError` now prints one message with what failed (for Claude: run `claude auth login`, or `claude setup-token` for unattended runs), saves `last_error` to `logs/state.json` (and `logs/status.md` for `run`), and exits 3 instead of a traceback.
+- Startup probe: `run` and `audit` make one tiny call to the primary model before any work, so a broken login fails fast with the same message. No probe when a pause is recorded in state; a rate limit on the probe is left to the normal tier logic.
 - Deterministic audit metadata header prepended to `logs/gap-report.md` after reply validation: audit date, test command/exit code/line count, evidence entries and truncations, and tracked source files reduced to declarations or dropped by the repository snapshot.
 
 ### Changed
-- `_evidence_text` now includes the recorded command (or `(not recorded)`), caps each stream at 8000 chars keeping the first 2000 and last 6000 chars with `[... N chars omitted ...]`, and caps total evidence at 60000 chars by dropping the oldest entries with an explicit marker naming them.
+- `_evidence_text` now includes the recorded command (or `(not recorded)`), caps each stream at 16000 chars keeping the first 4000 and last 12000 chars with `[... N chars omitted ...]`, and caps total evidence at 60000 chars by dropping the oldest entries with an explicit marker naming them.
 
 ## [0.1.1] - 2026-11-27
 

@@ -342,7 +342,7 @@ def test_gap_analyzer_prompt_has_inline_evidence_and_outputs_files(proj):
     r.gap_analyzer()
     p = prompts[0]
     assert "command: (not recorded)" in p and "exit code: 3" in p and "TAIL-OUT" in p and "TAIL-ERR" in p
-    assert "X" * 2000 + "TAIL-OUT" in p  # under 8000 char stream cap, kept in full
+    assert "X" * 2000 + "TAIL-OUT" in p  # under 16000 char stream cap, kept in full
     assert "unit tests alone are not proof" in p and "not proven" in p and "end-to-end evidence file" in p
 
 
@@ -606,10 +606,10 @@ def test_playwright_writes_command_txt_and_evidence_head_tail_and_total_cap(proj
     ev1 = proj / "logs" / "evidence" / "T-001"
     assert (ev1 / "command.txt").read_text().strip() == "echo smoke-ok"
 
-    # Stream > 8000 chars keeps first 2000 + marker + last 6000.
-    head = "H" * 2000
+    # Stream > 16000 chars keeps first 4000 + marker + last 12000.
+    head = "H" * 4000
     mid = "M" * 500
-    tail = "T" * 6000
+    tail = "T" * 12000
     (ev1 / "stdout.txt").write_text(head + mid + tail)
     text, meta = r._build_evidence()
     assert "command: echo smoke-ok" in text
@@ -623,8 +623,8 @@ def test_playwright_writes_command_txt_and_evidence_head_tail_and_total_cap(proj
         d.mkdir(parents=True, exist_ok=True)
         (d / "command.txt").write_text(f"cmd-{i}\n")
         (d / "exit_code.txt").write_text("0\n")
-        (d / "stdout.txt").write_text(f"S{i}" * 4500)  # 9000 chars -> capped to ~8030
-        (d / "stderr.txt").write_text(f"E{i}" * 4500)  # 9000 chars -> capped to ~8030
+        (d / "stdout.txt").write_text(f"S{i}" * 9000)  # 18000 chars -> capped to ~16030
+        (d / "stderr.txt").write_text(f"E{i}" * 9000)  # 18000 chars -> capped to ~16030
     total_text, total_meta = r._build_evidence()
     assert len(total_text) <= 60_000
     assert total_meta["dropped"]
@@ -660,7 +660,7 @@ def test_audit_header_lists_date_tests_evidence_and_reduced_or_dropped_source_fi
     ev.mkdir(parents=True)
     (ev / "command.txt").write_text("echo ok\n")
     (ev / "exit_code.txt").write_text("0\n")
-    (ev / "stdout.txt").write_text("Z" * 9000)  # truncated
+    (ev / "stdout.txt").write_text("Z" * 17000)  # truncated
     (ev / "stderr.txt").write_text("")
 
     reply = "# Gap Report\n| R-001 | met | logs/evidence/T-001/stdout.txt |\n"
