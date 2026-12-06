@@ -1,21 +1,27 @@
 """python -m foundry plan <project_dir> | run <project_dir> [--no-wait] [--keep-going] [--milestone M] [--sync-main] [--quiet] | audit <project_dir>
 
-Exit codes for run: 0 all done, 1 a task is blocked, tasks.md is invalid, or the integration branch is behind main, 2 paused (with --no-wait)."""
+Exit codes for run: 0 all done, 1 a task is blocked, tasks.md is invalid, or the integration branch is behind main, 2 paused (with --no-wait).
+Exit code 3 (run and audit): a model call failed for a reason other than a rate limit, such as an expired login.
+State is saved and one message says what failed; nothing is retried. `run` and `audit` first make one tiny probe call
+to the primary model to fail fast, except when a pause is already recorded in logs/state.json."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import re
 import sys
 from pathlib import Path
 
-from .adapters import build_agent, build_providers, load_config
+from .adapters import ProviderError, build_agent, build_providers, load_config
 from .orchestrator import run_queue, run_until_done, write_status
 from .runners import Runners
 from .tasks import parse_tasks, validate_tasks
-from .wrapper import ModelWrapper
+from .wrapper import TIER_PRIMARY, ModelWrapper, RateLimited
 
 PARKING_SPLIT = re.compile(r"(?m)^#\s+Parking\s+Lot\b")
+EXIT_PROVIDER_ERROR = 3
+PROBE_PROMPT = "Reply with OK."
 
 
 def make_wrapper(project: Path, cfg: dict, primary, fallback, name: str, **kw) -> ModelWrapper:
@@ -48,7 +54,29 @@ def _bad_audit_reply(text: str) -> str:
     return ""
 
 
-def main(argv=None, providers=None, agent_runner=None) -> int:
+def _probe(wrapper: ModelWrapper) -> None:
+    """One tiny primary call so a broken login fails before any work. Skipped when a pause is
+    recorded; a rate limit here is left for the normal tier logic to handle."""
+    state = wrapper.snapshot()
+    if state.get("paused_task") or state["tier"] != TIER_PRIMARY or state["resume_at"] > wrapper.clock():
+        return
+    with contextlib.suppress(RateLimited):
+        wrapper.primary(PROBE_PROMPT)
+
+
+def _provider_failed(err: ProviderError, wrapper: ModelWrapper | None, primary_name: str = "claude") -> int:
+    if wrapper:
+        wrapper.set_meta(last_error=str(err))
+    print(f"foundry: model call failed: {err}", file=sys.stderr)
+    if primary_name == "claude":
+        print("Claude login may be missing or expired: run `claude auth login`, "
+              "or `claude setup-token` for unattended runs.", file=sys.stderr)
+    return EXIT_PROVIDER_ERROR
+
+
+def main(argv=None, providers=None, agent_runner=None, probe=None) -> int:
+    """providers and agent_runner replace the real adapters (tests). probe defaults to on only
+    for the real adapters."""
     ap = argparse.ArgumentParser(prog="foundry")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("plan").add_argument("project")
@@ -65,8 +93,20 @@ def main(argv=None, providers=None, agent_runner=None) -> int:
 
     project = Path(args.project).expanduser().resolve()
     cfg = load_config(project / "project.yaml")
-    primary, fallback, name = providers or build_providers(cfg)
+    try:
+        primary, fallback, name = providers or build_providers(cfg)
+    except ProviderError as e:
+        return _provider_failed(e, None)
     wrapper = make_wrapper(project, cfg, primary, fallback, name)
+    try:
+        return _dispatch(args, project, cfg, wrapper, providers, agent_runner, providers is None if probe is None else probe)
+    except ProviderError as e:
+        if args.cmd == "run" and (project / "tasks.md").exists():
+            write_status(project / "logs" / "status.md", (project / "tasks.md").read_text(), wrapper.snapshot())
+        return _provider_failed(e, wrapper, wrapper.primary_name)
+
+
+def _dispatch(args, project: Path, cfg: dict, wrapper: ModelWrapper, providers, agent_runner, probe: bool) -> int:
     runner_fn = agent_runner if agent_runner is not None else (None if providers else build_agent(cfg))
     runners = Runners(project, wrapper, cfg, agent_runner=runner_fn)
 
@@ -91,6 +131,8 @@ def main(argv=None, providers=None, agent_runner=None) -> int:
         return 0
 
     if args.cmd == "audit":
+        if probe:
+            _probe(wrapper)
         reply = runners.gap_analyzer()
         if reason := _bad_audit_reply(reply):
             raw = project / "logs" / "gap-analyzer-reply.md"
@@ -133,6 +175,8 @@ def main(argv=None, providers=None, agent_runner=None) -> int:
             )
             return 1
     emit(runners.integration_line())
+    if probe:
+        _probe(wrapper)
 
     def after(task, outcome):
         if outcome.status == "blocked":

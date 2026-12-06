@@ -36,9 +36,10 @@ REJECTED_HEADING = "Rejected attempt: do not reapply as is; fix the cause"
 BLOCKED_NOTES_HEADING = "Previous attempt notes"
 BLOCKED_NOTES_CHARS = 4_000
 AUDIT_TESTS_CHARS = 12_000
-EVIDENCE_STREAM_CHARS = 8_000
-EVIDENCE_HEAD_CHARS = 2_000
-EVIDENCE_TAIL_CHARS = 6_000
+EVIDENCE_STREAM_CHARS = 16_000
+EVIDENCE_HEAD_CHARS = 4_000
+EVIDENCE_TAIL_CHARS = 12_000
+EVIDENCE_FILES = ("command.txt", "exit_code.txt", "stdout.txt", "stderr.txt")
 EVIDENCE_TOTAL_CHARS = 60_000
 SIBLING_CHARS = 40_000
 REJECTED_DIFF_CHARS = 20 * 1024
@@ -244,6 +245,15 @@ def parse_verdict(text: str) -> bool:
     line = next((l for l in text.splitlines() if l.strip()), "")
     line = re.sub(r"[*`_]", "", line).strip().strip(string.punctuation + string.whitespace).casefold()
     return bool(APPROVE_LINE.match(line))
+
+
+def _write_evidence(ev: Path, cmd: str, code, out: str, err: str) -> None:
+    """command.txt, exit_code.txt, stdout.txt, stderr.txt in `ev`, the layout audit evidence reads."""
+    ev.mkdir(parents=True, exist_ok=True)
+    (ev / "command.txt").write_text(f"{cmd}\n")
+    (ev / "exit_code.txt").write_text(f"{code}\n")
+    (ev / "stdout.txt").write_text(out)
+    (ev / "stderr.txt").write_text(err)
 
 
 def _slug(text: str) -> str:
@@ -831,7 +841,9 @@ class Runners:
     def verify(self, task: Task, branch: str) -> tuple[bool, str]:
         """Before review, in a worktree for `branch`: commands.build, then the task's `Verify:` line
         (no shell, first token must be in verify_allowlist), then commands.test. The full test suite
-        is never skipped, so it always gates the merge. With nothing configured this is a pass."""
+        is never skipped, so it always gates the merge. With nothing configured this is a pass.
+        Each step's output also goes to logs/evidence/<task-id>/verify/<step>/ for the audit; the folder
+        is cleared first, so only the task's last verify attempt is kept."""
         if problem := self.verify_problem(task):  # also checked before the developer runs
             return False, problem
         cmds = self.cfg.get("commands") or {}
@@ -846,10 +858,13 @@ class Runners:
         if not steps:
             return True, ""
         logs: list[str] = []
+        ev = self.dir / "logs" / "evidence" / task.id / "verify"
+        shutil.rmtree(ev, ignore_errors=True)
         with self._worktree(branch) as wt:
             for name, cmd, shell in steps:
                 rc, out, err, timeout_msg = self._run(name, cmd, wt, shell)
                 shown = cmd if isinstance(cmd, str) else shlex.join(cmd)
+                _write_evidence(ev / _slug(name), shown, rc if rc is not None else "timeout", out, err)
                 logs.append(f"$ {shown}  ({name}, exit {rc if rc is not None else 'timeout'})\n--- stdout\n{out}\n--- stderr\n{err}")
                 if rc != 0:
                     self.record("verify.txt", "\n".join(logs))
@@ -892,11 +907,7 @@ class Runners:
         code = rc if rc is not None else "timeout"
         self.record("smoke.txt", f"$ {cmd}\nexit code: {code}\n--- stdout\n{out}\n--- stderr\n{err}")
         ev = self.dir / "logs" / "evidence" / task.id
-        ev.mkdir(parents=True, exist_ok=True)
-        (ev / "command.txt").write_text(f"{cmd}\n")
-        (ev / "stdout.txt").write_text(out)
-        (ev / "stderr.txt").write_text(err)
-        (ev / "exit_code.txt").write_text(f"{code}\n")
+        _write_evidence(ev, cmd, code, out, err)
         if timeout_msg:
             return False, timeout_msg
         return rc == 0, f"smoke exit {rc}; evidence in {ev}\n{(out + err)[-1500:]}"
@@ -952,11 +963,7 @@ class Runners:
             rc, out, err, _ = self._run("audit_tests", cmd, wt, True)
         code: int | str = rc if rc is not None else "timeout"
         ev = self.dir / "logs" / "evidence" / "_tests"
-        ev.mkdir(parents=True, exist_ok=True)
-        (ev / "command.txt").write_text(f"{cmd}\n")
-        (ev / "exit_code.txt").write_text(f"{code}\n")
-        (ev / "stdout.txt").write_text(out)
-        (ev / "stderr.txt").write_text(err)
+        _write_evidence(ev, cmd, code, out, err)
         line_count = len(out.splitlines())
         meta = {"command": cmd, "exit_code": code, "lines": line_count, "ran": True}
         if rc != 0:
@@ -966,15 +973,24 @@ class Runners:
 
     def _build_evidence(self) -> tuple[str, dict]:
         """Build inline evidence text from logs/evidence/* (excluding _tests) and return (text, meta).
-        Each stream is capped at 8000 chars (head 2000 + marker + tail 6000); total evidence is
-        capped at 60000 chars by dropping the oldest entries with an explicit marker."""
+        Per task: the smoke entry (files directly in the task folder), then its verify entries from
+        verify/<step>/, labeled `(verify evidence)`. Each stream is capped at 16000 chars (head 4000
+        + marker + tail 12000); total evidence is capped at 60000 chars by dropping the oldest
+        entries with an explicit marker."""
         ev = self.dir / "logs" / "evidence"
         dirs = sorted(p for p in ev.glob("*") if p.is_dir() and p.name != "_tests") if ev.exists() else []
+        found: list[tuple[str, Path, str]] = []
+        for d in dirs:
+            if any((d / f).exists() for f in EVIDENCE_FILES):
+                found.append((d.name, d, ""))
+            if (d / "verify").is_dir():
+                found += [(f"{d.name}/verify/{v.name}", v, " (verify evidence)")
+                          for v in sorted((d / "verify").iterdir()) if v.is_dir()]
         entries: list[tuple[str, str, bool]] = []
         all_names: list[str] = []
         truncated_names: list[str] = []
-        for d in dirs:
-            all_names.append(d.name)
+        for name, d, label in found:
+            all_names.append(name)
             cmd_f = d / "command.txt"
             cmd_text = cmd_f.read_text(errors="replace").strip() if cmd_f.exists() else ""
             cmd_text = cmd_text or "(not recorded)"
@@ -992,15 +1008,15 @@ class Runners:
                 err_text, err_trunc = "(missing)", False
             was_trunc = out_trunc or err_trunc
             if was_trunc:
-                truncated_names.append(d.name)
+                truncated_names.append(name)
             entry = (
-                f"--- {d.name}\n"
+                f"--- {name}{label}\n"
                 f"command: {cmd_text}\n"
                 f"exit code: {code_text}\n"
                 f"stdout:\n{out_text}\n"
                 f"stderr:\n{err_text}"
             )
-            entries.append((d.name, entry, was_trunc))
+            entries.append((name, entry, was_trunc))
 
         dropped: list[str] = []
         kept = list(entries)
